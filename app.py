@@ -1,128 +1,96 @@
-# 9. 요약 (중기부 조간 요약 포함)
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+import base64
+import json
+import io
+import re
+import zipfile
+from decimal import Decimal, ROUND_HALF_UP
+
+import streamlit as st
+import streamlit.components.v1 as components
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+
+import kepco_collect
+import kepco_hwp
+import kepco_images
+from data_services import (
+    fetch_keywords,
+    fetch_headlines,
+    error_message,
+)
+
+
 # ==================================================
-elif st.session_state.page == "summary":
-    with st.container(key="editor_page_container"):
-        col_nav1, col_nav2 = st.columns([8, 2])
-        with col_nav1:
-            st.markdown(f'<div class="brief-nav" style="padding: 25px 0 25px 32px;">{logo_html}</div>', unsafe_allow_html=True)
-        with col_nav2:
-            st.markdown('<div style="padding: 26px 32px 0 0; text-align: right;">', unsafe_allow_html=True)
-            st.button("← 홈으로", key="sum_home", on_click=go_home)
-            st.markdown('</div>', unsafe_allow_html=True)
+# 1. 기본 설정
+# ==================================================
+st.set_page_config(
+    page_title="AI 큐레이터 | 일일브리핑",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
-        with st.container(key="sum_subtabs"):
-            sc1, sc2 = st.columns(2)
+BASE_DIR = Path(__file__).resolve().parent
+KST = timezone(timedelta(hours=9))
+WEEKDAYS = "월화수목금토일"
 
-            with sc1:
-                st.button(
-                    "1. 중기부 조간 요약",
-                    key="sum_sub1",
-                    on_click=lambda: set_sum_subtab("mss"),
-                    use_container_width=True,
-                )
-            with sc2:
-                st.button(
-                    "2. 문체부 조간 요약",
-                    key="sum_sub2",
-                    on_click=lambda: set_sum_subtab("mcst"),
-                    use_container_width=True,
-                )
+HTML_CANDIDATES = [
+    BASE_DIR / "briefing.html",
+    BASE_DIR / "일일브리핑_통합작성기.html",
+    BASE_DIR / "조간브리핑_통합작성기_서버연결.html",
+    BASE_DIR / "조간브리핑_통합작성기.html",
+    BASE_DIR / "완성본_조간브리핑_통합작성기.html",
+    BASE_DIR / "조간브리핑_통합편집_130836.html",
+]
 
-        current_sum_sub = st.session_state.get("sum_subtab", "mss")
+HTML_PATH = next(
+    (path for path in HTML_CANDIDATES if path.is_file()),
+    None,
+)
 
-        if current_sum_sub == "mss":
-            st.markdown(
-                """
-                <div class="sub-page-container">
-                    <h2>🏢 1. 중기부 조간 요약 (맞춤 양식 변환)</h2>
-                    <p>데이터 파일을 업로드하시면 요청하신 보도 양식에 맞춘 TXT 요약본으로 자동 변환해 드립니다.</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+LOGO_PATH = BASE_DIR / "ai_curator_logo.png"
 
-            with st.container():
-                st.markdown("### 📂 조간 데이터 파일 업로드")
-                uploaded_macro_file = st.file_uploader(
-                    "중기부 조간 데이터 파일 (.xlsx, .xls)",
-                    type=["xlsx", "xls"],
-                    key="mss_uploader"
-                )
+# 한국전력공사 자동보고서 프로그램(Windows용) 압축 파일
+KEPCO_ZIP_PATH = BASE_DIR / "KepcoReport_v6.zip"
+KEPCO_GUIDE_NAME = "KepcoReport_v6/사용방법.txt"
 
-                if uploaded_macro_file is not None:
-                    try:
-                        excel_file = pd.ExcelFile(uploaded_macro_file)
-                        sheet_names = excel_file.sheet_names
-                        df_mss = pd.read_excel(uploaded_macro_file, sheet_name=sheet_names[0])
+if "page" not in st.session_state:
+    st.session_state.page = "home"
 
-                        st.success(f"데이터 로드 성공! (총 {len(df_mss)}행 감지)")
+if "eff_subtab" not in st.session_state:
+    st.session_state.eff_subtab = "monitoring"
 
-                        with st.expander("업로드된 데이터 미리보기"):
-                            st.dataframe(df_mss.head())
+if "sum_subtab" not in st.session_state:
+    st.session_state.sum_subtab = "mss"
 
-                        if st.button("🚀 요청 양식으로 TXT 변환", key="run_mss_python", type="primary"):
-                            with st.spinner("요청하신 양식에 맞춰 변환 중..."):
 
-                                # 실제 엑셀 열 이름 기준으로 기사와 URL을 매칭합니다.
-                                cleaned_df = df_mss.dropna(how="all").fillna("")
-                                cleaned_df.columns = [str(c).strip() for c in cleaned_df.columns]
-                                required = ["기사 제목", "매체명"]
-                                missing = [c for c in required if c not in cleaned_df.columns]
-                                if missing:
-                                    raise ValueError(f"필수 열이 없습니다: {', '.join(missing)}")
+def goseong_contents(rows):
+    """지역별로 기사를 모으고 지역과 기사 모두 원본의 등장 순서를 유지한다."""
+    headers = ("지역", "매체명", "기사제목")
+    groups = {}
+    columns = None
+    for number, row in enumerate(rows, 1):
+        values = [str(value).strip() if value is not None else "" for value in row]
+        normalized = ["".join(value.split()) for value in values]
+        if all(header in normalized for header in headers):
+            columns = [normalized.index(header) for header in headers]
+            continue
+        if columns is None:
+            continue
+        region, media, title = (values[i] if i < len(values) else "" for i in columns)
+        if not any((region, media, title)):
+            continue
+        if not all((region, media, title)):
+            raise ValueError(f"{number}행의 지역, 매체명, 기사제목 중 빈 칸이 있습니다. 원본에서 채워 주세요.")
+        groups.setdefault(region, []).append(f"▸ {media} = {title}")
+    if columns is None:
+        raise ValueError("선택한 시트에서 지역, 매체명, 기사제목이 함께 있는 제목 행을 찾을 수 없습니다.")
+    if not groups:
+        raise ValueError("제목 행 아래에 기사가 없습니다.")
+    return groups
 
-                                txt_lines = [f"< {today_title()}, 조간 주요 보도 >\n\n"]
-                                for _, row in cleaned_df.iterrows():
-                                    title = str(row.get("기사 제목", "")).strip()
-                                    press = str(row.get("매체명", "")).strip()
-                                    if not title:
-                                        continue
-                                    if title.startswith("■"):
-                                        txt_lines.append(f"{title}\n\n")
-                                        continue
-                                    if not press:
-                                        continue
 
-                                    naver_url = str(row.get("Naver수집URL", "")).strip()
-                                    original_url = str(row.get("기사URL", "")).strip()
-                                    url = next((u for u in (naver_url, original_url)
-                                                if u.startswith(("https://", "http://"))), "")
-                                    txt_lines.append(f"ㅇ {press}, {title}\n")
-                                    if url:
-                                        txt_lines.append(f"{url}\n")
-                                    txt_lines.append("\n")
-
-                                text_content = "".join(txt_lines)
-
-                            st.success("양식 변환이 완료되었습니다!")
-                            st.text_area("변환된 텍스트 미리보기", text_content, height=350, key="mss_preview")
-
-                            st.download_button(
-                                label="📥 양식 맞춤 텍스트 파일 다운로드 (.txt)",
-                                data=text_content.encode("utf-8-sig"),
-                                file_name="중기부_조간요약_양식적용.txt",
-                                mime="text/plain",
-                                key="download_mss_txt"
-                            )
-
-                            try:
-                                st.download_button(
-                                    label="🖼️ 이미지 파일 다운로드 (.jpg)",
-                                    data=text_to_jpg(text_content),
-                                    file_name="중기부_조간요약_양식적용.jpg",
-                                    mime="image/jpeg",
-                                    key="download_mss_jpg"
-                                )
-                            except Exception as exc:
-                                st.warning(f"이미지(JPG) 변환에 실패했습니다: {exc}")
-
-                    except Exception as exc:
-                        st.error(f"데이터를 처리하는 도중 오류가 발생했습니다: {exc}")
-
-        elif current_sum_sub == "mcst":
-            st.markdown(
-                """
-                <div class="sub-page-container">
-                    <h2>🏛️ 2. 문체부 조간 요약</h2>
-                    <p>문화체육관광부 관련 조간 뉴스 및 주요 동향 요약 공간입니다.</p>
-                </div>
+def goseong_excel(groups):
+    from openpyxl import Workbook
